@@ -553,12 +553,12 @@
         <div class="panel-header">
           <div>
             <div class="panel-title">실시간 이동 경로 지도</div>
-            <div class="panel-sub">마커를 클릭하면 상세 시간과 구글맵 링크를 볼 수 있습니다</div>
+            <div class="panel-sub" id="mapSubText">이력을 클릭하면 해당 위치만 단독으로 확대 표시됩니다</div>
           </div>
         </div>
         <div class="map-wrapper">
           <div id="map"></div>
-          <button class="map-overlay-btn" onclick="fitAllMarkers()">전체 경로 한눈에 보기</button>
+          <button class="map-overlay-btn" onclick="showAllMarkers()">전체 경로 한눈에 보기</button>
         </div>
       </div>
 
@@ -566,7 +566,7 @@
         <div class="panel-header">
           <div>
             <div class="panel-title">위치 및 시간 상세 이력</div>
-            <div class="panel-sub">년-월-일 · 시각 · 주변 상호명 · 도로명주소</div>
+            <div class="panel-sub">항목을 클릭하면 지도에 해당 위치만 표시됩니다</div>
           </div>
         </div>
 
@@ -597,7 +597,7 @@
 
     let allLogs = [];
     let currentFilter = "ALL";
-    let selectedIndex = -1;
+    let selectedLogKey = null;
     let geoCache = JSON.parse(localStorage.getItem(GEO_CACHE_KEY) || "{}");
     let map, markerGroup, polyline, boundsGroup;
 
@@ -693,16 +693,28 @@
         const res = await fetch(url);
         const rows = await res.json();
 
+        const seen = new Set();
         allLogs = [];
         for (const r of rows) {
           const lat = parseFloat(r.lat);
           const lng = parseFloat(r.lng);
           if (isNaN(lat) || isNaN(lng)) continue;
+
+          const dateStr = String(r.date || "").slice(0, 10);
+          const timeStr = String(r.time || "");
+          const sourceStr = r.source || "위치 전송";
+
+          // 중복 기록(같은 날짜·시각·구분·좌표) 자동 제거
+          const dupKey = `${dateStr}|${timeStr}|${sourceStr}|${lat.toFixed(5)}|${lng.toFixed(5)}`;
+          if (seen.has(dupKey)) continue;
+          seen.add(dupKey);
+
           const geo = await resolvePlaceName(lat, lng);
           allLogs.push({
-            date: String(r.date || "").slice(0, 10),
-            time: String(r.time || ""),
-            source: r.source || "위치 전송",
+            key: dupKey,
+            date: dateStr,
+            time: timeStr,
+            source: sourceStr,
             lat,
             lng,
             placeName: geo.placeName,
@@ -711,6 +723,7 @@
         }
 
         allLogs.sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+        selectedLogKey = null;
         updateDashboard();
         statusEl.textContent = `동기화 완료 (${new Date().toTimeString().slice(0,5)} 기준)`;
         statusEl.style.color = "#059669";
@@ -731,8 +744,10 @@
       allLogs = [];
       for (const s of samples) {
         const geo = await resolvePlaceName(s.lat, s.lng);
-        allLogs.push({ ...s, placeName: geo.placeName, address: geo.address });
+        const key = `${s.date}|${s.time}|${s.source}|${s.lat.toFixed(5)}|${s.lng.toFixed(5)}`;
+        allLogs.push({ ...s, key, placeName: geo.placeName, address: geo.address });
       }
+      selectedLogKey = null;
       updateDashboard();
       statusEl.textContent = "샘플 데이터 미리보기 중";
       statusEl.style.color = "#059669";
@@ -764,9 +779,20 @@
       renderList();
     }
 
+    // 전체 경로 보기
+    function showAllMarkers() {
+      selectedLogKey = null;
+      document.getElementById("mapSubText").textContent = "전체 이동 경로를 표시 중입니다 (이력 클릭 시 단독 표시)";
+      renderMap();
+      renderList();
+    }
+
     function renderMap() {
       markerGroup.clearLayers();
-      if (polyline) map.removeLayer(polyline);
+      if (polyline) {
+        map.removeLayer(polyline);
+        polyline = null;
+      }
       boundsGroup = [];
 
       allLogs.forEach((item, idx) => {
@@ -790,7 +816,7 @@
 
         const marker = L.marker([item.lat, item.lng], { icon: customIcon }).bindPopup(`
           <div style="font-family:'Noto Sans KR',sans-serif; min-width:170px;">
-            <div style="font-weight:700; font-size:13px; margin-bottom:2px;">${item.placeName}</div>
+            <div style="font-weight:700; font-size:13px; margin-bottom:2px;">${isLatest ? '[최신] ' : ''}${item.placeName}</div>
             <div style="font-size:11px; color:#64748b; margin-bottom:6px;">${item.date} ${item.time} · ${item.source}</div>
             <a href="${gmapUrl}" target="_blank" style="font-size:11px; color:#2563eb; font-weight:600; text-decoration:none;">구글맵에서 주변 상호 보기 ↗</a>
           </div>
@@ -803,6 +829,47 @@
         polyline = L.polyline(boundsGroup, { color: "#2563eb", weight: 3, opacity: 0.65, dashArray: "6, 6" }).addTo(map);
         fitAllMarkers();
       }
+    }
+
+    // 선택한 이력 1개만 지도에 단독 표시
+    function showSingleRecordOnMap(item) {
+      markerGroup.clearLayers();
+      if (polyline) {
+        map.removeLayer(polyline);
+        polyline = null;
+      }
+
+      const isLatest = (item === allLogs[0]);
+      const gmapUrl = `https://www.google.com/maps/search/?api=1&query=${item.lat},${item.lng}`;
+      const markerHtml = `<div style="
+        width:20px;
+        height:20px;
+        background:${isLatest ? '#ef4444' : '#2563eb'};
+        border:3px solid #fff;
+        border-radius:50%;
+        box-shadow:0 3px 8px rgba(0,0,0,0.4);
+      "></div>`;
+
+      const customIcon = L.divIcon({
+        html: markerHtml,
+        className: "",
+        iconSize: [20, 20],
+        iconAnchor: [10, 10]
+      });
+
+      const marker = L.marker([item.lat, item.lng], { icon: customIcon }).bindPopup(`
+        <div style="font-family:'Noto Sans KR',sans-serif; min-width:180px;">
+          <div style="font-weight:700; font-size:13px; margin-bottom:2px;">${isLatest ? '[최신] ' : ''}${item.placeName}</div>
+          <div style="font-size:11px; color:#64748b; margin-bottom:4px;">${item.date} ${item.time} · ${item.source}</div>
+          <div style="font-size:11px; color:#475569; margin-bottom:6px;">${item.lat.toFixed(5)}, ${item.lng.toFixed(5)}</div>
+          <a href="${gmapUrl}" target="_blank" style="font-size:11px; color:#2563eb; font-weight:600; text-decoration:none;">구글맵에서 열기 ↗</a>
+        </div>
+      `);
+
+      markerGroup.addLayer(marker);
+      marker.openPopup();
+      map.setView([item.lat, item.lng], 17);
+      document.getElementById("mapSubText").textContent = `선택 위치: ${item.date} ${item.time} (${item.source})`;
     }
 
     function fitAllMarkers() {
@@ -831,13 +898,13 @@
       }
 
       listEl.innerHTML = "";
-      filtered.forEach((item, idx) => {
+      filtered.forEach(item => {
         const isBtn = item.source.includes("버튼");
         const isLatest = (item === allLogs[0]);
         const gmapUrl = `https://www.google.com/maps/search/?api=1&query=${item.lat},${item.lng}`;
 
         const row = document.createElement("div");
-        row.className = "log-item" + (selectedIndex === idx ? " selected" : "");
+        row.className = "log-item" + (selectedLogKey === item.key ? " selected" : "");
         row.innerHTML = `
           <div class="time-col">
             <span class="date-text">${item.date}</span>
@@ -857,9 +924,9 @@
           </div>
         `;
         row.onclick = () => {
-          selectedIndex = idx;
+          selectedLogKey = item.key;
           renderList();
-          map.setView([item.lat, item.lng], 17);
+          showSingleRecordOnMap(item);
         };
         listEl.appendChild(row);
       });
